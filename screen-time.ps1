@@ -1,5 +1,5 @@
 ﻿# screen-time-counter - 屏幕点亮时长计数器
-# 版本 1.3.0
+# 版本 1.4.0
 #
 # 记录屏幕真正亮着的时长。规则一句话：
 #   屏幕亮着就算，屏幕灭了就停。不做任何「人在不在」的判断，也不看键盘鼠标有没有动。
@@ -7,6 +7,8 @@
 # 紧邻的两段（间隔 60 秒内）会自动合并，免得重启一次就多出一段。
 #
 # 屏幕开关由系统的「显示器电源状态」通知驱动（GUID_CONSOLE_DISPLAY_STATE），是事件而不是猜。
+# 按显示器自己的电源键关屏时系统不发这条通知，所以另外每 15 秒用 DDC/CI 问一次显示器的电源状态，
+# 读到「关」也停（1.4.0 新增）。
 # 没运行的那段时间可以用系统日志回填（-Backfill），降级口径是「机器在运行就算」。
 
 param(
@@ -18,7 +20,7 @@ param(
   [int]$IntervalSec = 30
 )
 
-$ToolVersion = '1.3.1'   # 版本号：第二行注释和 README 开头要跟它一致
+$ToolVersion = '1.4.0'   # 版本号：第二行注释和 README 开头要跟它一致
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $StatePath = Join-Path $Root 'state.json'
@@ -38,6 +40,10 @@ Add-Type -AssemblyName System.Drawing
 # 查鼠标左键此刻是不是按着：用来判断「点到面板外面了」
 Add-Type -Namespace ScreenTimeUi -Name Keys -MemberDefinition @'
 [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
+'@ -ErrorAction SilentlyContinue
+# 2026-11-25：托盘图标的 HICON 必须自己释放。GetHicon 出来的句柄没人管会一直漏。
+Add-Type -Namespace ScreenTimeUi -Name IconNative -MemberDefinition @'
+[DllImport("user32.dll", SetLastError=true)] public static extern bool DestroyIcon(System.IntPtr hIcon);
 '@ -ErrorAction SilentlyContinue
 
 $csSource = @'
@@ -186,6 +192,148 @@ public class ScreenTimeWatch : NativeWindow
 '@
 Add-Type -TypeDefinition $csSource -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Runtime.InteropServices | Out-Null
 
+# ---------------------------------------------------------------- 显示器自己报的电源状态（DDC/CI）
+# 系统的显示器电源通知只在系统自己关屏时才发。用户按显示器上的电源键关屏，系统完全不知道，
+# 所以另外开一路：直接问显示器「你现在开着还是关着」（DDC/CI 的 VCP 0xD6）。
+# 实测这台机器（2026-12-08 18:10）：按下电源键后第一下读不到，之后稳定报 4（关），
+# 重新开屏后报 1（开）；单次查询约 63 毫秒。读不到不改变状态——I2C 会抖，不能把读失败当成关屏。
+# 查询放在 C# 的后台线程里跑，界面线程只取结果，不会被 DDC 卡住。
+$monitorCs = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public class MonitorPower
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct PHYSICAL_MONITOR
+    {
+        public IntPtr hPhysicalMonitor;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szPhysicalMonitorDescription;
+    }
+
+    public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData);
+
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+    [DllImport("dxva2.dll", SetLastError = true)] static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, out uint n);
+    [DllImport("dxva2.dll", SetLastError = true)] static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, uint n, [Out] PHYSICAL_MONITOR[] arr);
+    [DllImport("dxva2.dll", SetLastError = true)] static extern bool GetVCPFeatureAndVCPFeatureReply(IntPtr h, byte code, IntPtr pvct, out uint cur, out uint max);
+    [DllImport("dxva2.dll", SetLastError = true)] static extern bool DestroyPhysicalMonitor(IntPtr h);
+
+    static readonly object _lock = new object();
+    static readonly MonitorEnumProc _cb = Collect;
+    static List<IntPtr> _mons = new List<IntPtr>();
+    static readonly Queue<string> _queue = new Queue<string>();
+
+    // 1 = 开着，0 = 关了，-1 = 还不知道
+    public static volatile int State = -1;
+    public static volatile bool Supported = true;
+
+    static int _offStreak = 0;
+    static int _failStreak = 0;
+    static DateTime _lastOn = DateTime.Now;
+    static Thread _thread;
+
+    static bool Collect(IntPtr h, IntPtr hdc, IntPtr rc, IntPtr d) { _mons.Add(h); return true; }
+
+    // 读一次：1 开着，0 关了，-1 读不到
+    public static int ReadOnce()
+    {
+        try
+        {
+            List<IntPtr> mons = new List<IntPtr>();
+            _mons = mons;
+            if (!EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, _cb, IntPtr.Zero)) return -1;
+            foreach (IntPtr hm in mons)
+            {
+                uint n;
+                if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out n) || n == 0) continue;
+                PHYSICAL_MONITOR[] arr = new PHYSICAL_MONITOR[n];
+                if (!GetPhysicalMonitorsFromHMONITOR(hm, n, arr)) continue;
+                foreach (PHYSICAL_MONITOR pm in arr)
+                {
+                    uint cur, max;
+                    bool ok = GetVCPFeatureAndVCPFeatureReply(pm.hPhysicalMonitor, 0xD6, IntPtr.Zero, out cur, out max);
+                    DestroyPhysicalMonitor(pm.hPhysicalMonitor);
+                    if (!ok) continue;
+                    if (cur == 1) return 1;
+                    if (cur >= 2) return 0;
+                }
+            }
+        }
+        catch { }
+        return -1;
+    }
+
+    // 拿走一条已经确认的变化："本地时间 tick|1 或 0"，没有就返回 null
+    public static string TakeTransition()
+    {
+        lock (_lock)
+        {
+            if (_queue.Count == 0) return null;
+            return _queue.Dequeue();
+        }
+    }
+
+    static void Push(DateTime t, int st)
+    {
+        lock (_lock) { _queue.Enqueue(t.Ticks.ToString() + "|" + st.ToString()); }
+    }
+
+    public static void Start(int initial, int pollSeconds)
+    {
+        State = initial;
+        _lastOn = DateTime.Now;
+        if (initial == 0) _offStreak = 2;
+        if (_thread != null) return;
+        _thread = new Thread(delegate() { Loop(pollSeconds); });
+        _thread.IsBackground = true;
+        _thread.Start();
+    }
+
+    static void Loop(int pollSeconds)
+    {
+        while (true)
+        {
+            DateTime now = DateTime.Now;
+            int v = ReadOnce();
+            if (v < 0)
+            {
+                _failStreak++;
+                if (_failStreak >= 20) Supported = false;   // 这台上不了 DDC/CI，退回只认系统通知
+            }
+            else
+            {
+                _failStreak = 0;
+                if (v == 1)
+                {
+                    _offStreak = 0;
+                    _lastOn = now;
+                    if (State != 1)
+                    {
+                        if (State == 0) Push(now, 1);
+                        State = 1;
+                    }
+                }
+                else
+                {
+                    _offStreak++;
+                    // 连续两次读到「关」才算，免得一次 I2C 抖动把一段切碎
+                    if (_offStreak >= 2 && State != 0)
+                    {
+                        Push(_lastOn, 0);   // 收在最后一次确认「开着」的时刻，不把轮询延迟算进去
+                        State = 0;
+                    }
+                }
+            }
+            Thread.Sleep(pollSeconds * 1000);
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $monitorCs -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Runtime.InteropServices | Out-Null
+
 # ---------------------------------------------------------------- 状态
 
 # 系统里有没有进程/驱动占着显示器（比如正在放视频）。
@@ -222,6 +370,32 @@ function Get-DisplayOnGuess {
     if ($m.Count -eq 0) { return $true }
     return (@($m | Where-Object { $_.Active }).Count -gt 0)
   } catch { return $true }
+}
+
+# 取出 DDC/CI 那边确认过的变化，逐条处理：读到「关」就把当前这段收尾，读到「开」再把新的一段起上。
+# 时间是通道给的时间（关屏那条是最后一次确认「开着」的时刻），不用处理这一刻的时钟，
+# 否则心跳 30 秒的延迟会白算进去。
+function Update-FromMonitorProbe {
+  while ($true) {
+    $t = [MonitorPower]::TakeTransition()
+    if (-not $t) { break }
+    $parts = $t -split '\|'
+    if ($parts.Count -lt 2) { continue }
+    $at = [datetime]::new([long]$parts[0])
+    $st = [int]$parts[1]
+    if ($st -eq 0) {
+      if ($script:MonOn) {
+        $script:MonOn = $false
+        Write-Log "显示器关（DDC/CI 读到「关」），这一段收在 $($at.ToString('HH:mm:ss'))"
+        if ($script:State.current) { Close-Segment $script:State $at }
+      }
+    } elseif (-not $script:MonOn) {
+      $script:MonOn = $true
+      Write-Log "显示器亮（DDC/CI 读到「开」），从 $($at.ToString('HH:mm:ss')) 接着算"
+      if ($script:OsOn -and -not $script:State.current) { Start-Segment $script:State $at }
+    }
+    $script:DisplayOn = ($script:MonOn -and $script:OsOn)
+  }
 }
 
 function Get-DayKey($d) { return ([datetime]$d).ToString('yyyy-MM-dd') }   # 参数不声明类型，避免被转成区域格式
@@ -916,8 +1090,14 @@ function New-TimeIcon([int]$sec) {
   $fmt.LineAlignment = [System.Drawing.StringAlignment]::Center
   $g.DrawString($txt, $font, [System.Drawing.Brushes]::White, (New-Object System.Drawing.RectangleF 0, 0, 32, 32), $fmt)
   $g.Dispose()
-  $ico = [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+  # 2026-11-25：GetHicon 返回的 HICON 不会被 FromHandle 接管所有权，没人释放就一直漏，
+  # 心跳每 30 秒漏 1 个，约 3.5 天撞满进程 10,000 的 GDI 上限，然后就是 GetHicon 报
+  # 「GDI+ 中发生一般性错误」、ToolStrip 绘制抛 OutOfMemoryException。
+  # 改成：克隆出独立 Icon（自带句柄），再销毁原句柄。
+  $hIcon = $bmp.GetHicon()
+  $ico = ([System.Drawing.Icon]::FromHandle($hIcon)).Clone()
   $bmp.Dispose()
+  [void][ScreenTimeUi.IconNative]::DestroyIcon($hIcon)
   return $ico
 }
 
@@ -1625,6 +1805,8 @@ function Update-Tray {
         if ($script:DisplayOn) { Start-Segment $script:State $now }
       }
     }
+    # 按显示器电源键关屏时系统不发通知，这一路（DDC/CI）补上
+    Update-FromMonitorProbe
     # 注意：这里**不要**加「空闲超过灭屏时间就当成屏幕灭了」的兜底。
     # 实测过：这台机器上屏幕并不按设置的 5 分钟自动灭（DSH 持有 AWAYMODE 请求，
     # 音频驱动也占着），空闲涨到 262 秒屏幕照样是亮的。按空闲判会把你长时间
@@ -1720,12 +1902,14 @@ function Start-Tray {
       $script:NotifSeen = $true
       Write-Log "收到显示器通知：$state（空闲 $([ScreenTimeWatch]::IdleSeconds()) 秒）"
       if ($state -eq 0) {
-        Close-Segment $script:State $now
-        $script:DisplayOn = $false
+        $script:OsOn = $false
+        if ($script:State.current) { Close-Segment $script:State $now }
       } else {
-        if (-not $script:DisplayOn) { Start-Segment $script:State $now }
-        $script:DisplayOn = $true
+        # 系统说亮、但显示器自己还报「关」的时候不算亮——按显示器电源键时就是这种
+        $script:OsOn = $true
+        if ($script:MonOn -and -not $script:State.current) { Start-Segment $script:State $now }
       }
+      $script:DisplayOn = ($script:OsOn -and $script:MonOn)
       Update-Tray
     } catch { Write-Log "处理显示器通知出错：$($_.Exception.Message)" }
   }
@@ -1771,8 +1955,14 @@ $script:HostApps = Get-HostApps
 $script:NotifSeen = $false
 $script:LastBroadcast = ""
 $script:TimeoutSec = Get-MonitorTimeoutSec
-# 启动时先猜一下屏幕状态，第一个系统通知到来后会纠正
-$script:DisplayOn = Get-DisplayOnGuess
+# 屏幕状态取两路信号的「与」：
+#   OsOn  = 系统发的显示器电源通知（系统主动关屏时才发）
+#   MonOn = 直接问显示器（按显示器电源键关屏时只有这一路知道）
+# 启动时各读一次，之后靠通知和后台轮询纠正。
+$script:OsOn = Get-DisplayOnGuess
+$script:MonProbeInit = [MonitorPower]::ReadOnce()
+$script:MonOn = ($script:MonProbeInit -ne 0)
+$script:DisplayOn = ($script:OsOn -and $script:MonOn)
 
 # 诊断模式只读，不改状态、不留记录
 if ($Once) {
@@ -1862,5 +2052,11 @@ $script:AppStart = $null
 # 收尾之后把心跳时间对齐到现在，否则第一个心跳会把刚起的这一段当成「挂起」
 $state.lastTick = (Get-Date).ToString('o')
 if ($script:DisplayOn) { Start-Segment $state (Get-Date) }
+
+# DDC/CI 轮询只在托盘模式起；-Once / -Detail / -Panel / -Backfill 用不着
+[MonitorPower]::Start($script:MonProbeInit, 15)
+$script:MonOn = ([MonitorPower]::State -ne 0)
+$script:DisplayOn = ($script:OsOn -and $script:MonOn)
+Write-Log "显示器电源探测：初始读数 $($script:MonProbeInit)（1 开、0 关、-1 读不到），每 15 秒问一次"
 
 Start-Tray

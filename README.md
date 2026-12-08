@@ -17,11 +17,11 @@ This little tool turns that into a single number in the tray.
 **Why keep it in the tray**
 
 - **Entirely local, no network**: every record stays on this machine.
-- **Not a guess**: the time comes from the system's display power notifications — it starts when the screen turns on and stops when it turns off.
+- **Not a guess**: the time comes from the system's display power notifications — it starts when the screen turns on and stops when it turns off. If you switch the monitor off with its own power button, the system sends nothing, so it also asks the monitor directly.
 - **No leftovers**: no admin rights, no runtime, no system service; deleting one folder removes it completely.
 - **Easy to read at a glance**: the tray shows today's office time, and the panel breaks it down by program with a 24-hour timeline.
 
-Version 1.3.1 ｜ MIT license (see [LICENSE](LICENSE)) ｜ A personal tool; Windows 10/11; no promise it fits your setup
+Version 1.4.0 ｜ MIT license (see [LICENSE](LICENSE)) ｜ A personal tool; Windows 10/11; no promise it fits your setup
 
 ---
 
@@ -101,6 +101,9 @@ To make it match the tray dot: right-click the shortcut → Properties → Chang
 
 - **Screen state is not guessed**: it subscribes to the system's display power notifications, so on and off each arrive as an event,
   and every one is written to the log verbatim.
+- **Two signals decide whether the screen is on**: those notifications (sent only when Windows itself turns the display off) plus a DDC/CI
+  query every 15 seconds that asks the monitor directly (the only source that knows when the monitor's own power button was pressed).
+  The screen counts as on only when both agree; a failed query leaves the state unchanged.
 - **Time is settled by a 30-second heartbeat**; two adjacent segments (within 60 seconds) are merged automatically.
 - **Time while it was not running is backfilled from the system log**: boot, sleep and wake records; running counts, sleeping stops the clock.
 - **State is written to a temp file and then swapped in**; if it cannot be read, the remains are kept, a line goes into the log,
@@ -110,10 +113,12 @@ To make it match the tray dot: right-click the shortcut → Properties → Chang
 
 Once it starts with Windows, it does three things:
 
-1. It subscribes to the system's display power-state notifications. Turning the screen on or off delivers an event:
+1. It subscribes to the system's display power-state notifications. When Windows itself turns the screen off, an event arrives:
    this is exact, not a guess.
-2. While the screen is on, it counts.
-3. When the screen goes off (or you exit the program, or the machine is detected as suspended), the segment is closed and counted in full,
+2. Every 15 seconds it asks the monitor itself, over DDC/CI, whether it is on or off. Pressing the monitor's own power button sends no
+   notification; this query is the only source that notices. The screen counts as on only when both agree, and a failed query changes nothing.
+3. While the screen is on, it counts.
+4. When the screen goes off (or you exit the program, or the machine is detected as suspended), the segment is closed and counted in full,
    with no deduction.
 
 Two adjacent segments (within 60 seconds of each other) are merged, so one restart does not create an extra meaningless segment.
@@ -177,7 +182,8 @@ records from the system log and counting "the machine was running" as in-use —
 - Days before you installed it have no data. To approximate old dates you can only read the system log and reason from boot and sleep times;
   the error is the few minutes between the screen going off and the machine sleeping.
 - It only records "the screen was on", with no idea what you were doing. Watching videos, writing code, staring into space: all the same.
-- If you switch the monitor off with its own power button, the system does not know, and that time is still counted.
+- Turning the monitor off is detected through a DDC/CI query, which requires a monitor that supports it (most do). If it cannot be read,
+  the tool falls back to system notifications only, and that time is counted the old way.
 - Locking the screen (Win+L) leaves the display on, so it counts too.
 
 ## Troubleshooting
@@ -220,6 +226,7 @@ Nothing else on the system was changed: no registry entries, no services, no ins
 
 ## Version history
 
+- **1.4.0** (2026-12-08) — switching the monitor off with its own power button now stops the clock: a background DDC/CI query asks the monitor for its power state every 15 seconds, closes the segment when it reports off, and starts a new one when it comes back. Both signals must agree that the screen is on.
 - **1.3.1** (2026-11-09) — state files are replaced atomically (File.Replace) and every heartbeat appends to state.journal; on restart the unfinished segment is recovered from the journal, so a suspended machine or a killed process no longer costs a whole day; the backup is refreshed hourly.
 - **1.3.0** (2026-10-19) — manual offline mode: when you leave but the machine keeps running, flip the switch at the top right of the panel; the time is still recorded but no longer counts as office time. The timeline, the 7-day bars and per-program bars mark offline stretches in grey-blue.
 - **1.2** (2026-10-14) — a segment that crosses midnight is now split by day. It used to be filed entirely under the day it started, so using the machine from the evening into the small hours made the new day show almost nothing; app time is split the same way.
